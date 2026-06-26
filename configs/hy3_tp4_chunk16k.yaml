@@ -1,0 +1,56 @@
+{
+  "name": "hy3_tp4_chunk16k",
+  "description": "One TP rank of representative Hy3-preview BF16 GQA chunked prefill on RTX 5090.",
+  "workload": {
+    "batch_size": 1,
+    "query_heads": 16,
+    "kv_heads": 2,
+    "head_dim": 128,
+    "query_length": 16384,
+    "kv_lengths": [16384, 32768, 49152, 65536, 81920],
+    "dtype": "bfloat16",
+    "causal": true
+  },
+  "backend": {
+    "requested": "flash_attn",
+    "allow_backend_fallback": false,
+    "sdpa_flash_only": true,
+    "optional_parameters": {
+      "num_splits": null
+    }
+  },
+  "timing": {
+    "warmup_sec": 60.0,
+    "steady_sec": 180.0,
+    "timing_batch_size": 16,
+    "stage_dwell_sec": 20.0,
+    "cycles": 10,
+    "cuda_graph": false
+  },
+  "telemetry": {
+    "interval_ms": 20,
+    "power_cap_proximity_watts": 15.0
+  },
+  "correctness": {
+    "seed": 1234,
+    "sample_count": 64,
+    "atol": 0.02,
+    "rtol": 0.02
+  },
+  "replicas": {
+    "allowed": [1, 2, 4],
+    "default": 1,
+    "shared_kv_cache": false
+  },
+  "analysis": {
+    "nominal_bf16_peak_tflops": null,
+    "latency_spike_mad_multiplier": 5.0
+  },
+  "temperature": {
+    "policy": "continuous",
+    "gate_below_c": null
+  },
+  "output": {
+    "directory": "results"
+  }
+}

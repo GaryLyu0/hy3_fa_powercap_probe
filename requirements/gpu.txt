@@ -1,0 +1,8 @@
+-r base.txt
+
+# Install CUDA-enabled PyTorch and FlashAttention builds that match the target
+# workstation manually or from an offline wheelhouse. Do not assume public
+# package-index access on the lab machine.
+torch
+pynvml
+flash-attn

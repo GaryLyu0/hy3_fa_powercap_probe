@@ -1,0 +1,30 @@
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+build/
+dist/
+
+# Benchmark and profiler outputs stay local to the lab workstation.
+results/*
+!results/.gitkeep
+*.nsys-rep
+*.qdrep
+*.ncu-rep
+*.sqlite
+
+# Offline bundles can be large and machine-specific.
+wheelhouse/*
+!wheelhouse/.gitkeep
+offline_manifest.json
+
+# Local logs and temporary manifests.
+logs/
+release_manifest.json
+*.zip
+*.sha256
+environment.json

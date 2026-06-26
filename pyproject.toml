@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "hy3-fa-powercap-probe"
+version = "0.1.0"
+description = "CPU-safe tooling and RTX 5090 lab benchmark harness for Hy3-style FlashAttention power-cap stability studies."
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = []
+
+[project.optional-dependencies]
+cpu = ["pytest>=8.0", "PyYAML>=6.0"]
+gpu = ["torch", "pynvml"]
+
+[project.scripts]
+hy3-fa-powercap = "hy3_fa_powercap.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+addopts = "-q"
