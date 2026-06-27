@@ -5,21 +5,30 @@ from dataclasses import asdict
 from datetime import datetime, timezone
 import hashlib
 import json
+import logging
 from pathlib import Path
 import platform
 import socket
 import subprocess
+import sys
 import time
 from typing import Any
 
 from .analysis.mac_model import attention_cost
 from .analysis.report import summarize_iterations, write_report
 from .backends import BackendError, select_backend
+from .calibration import select_replica_count
 from .config import BenchmarkConfig
+from .correctness import compare_samples, deterministic_sample_indices, sample_output
 from .environment import collect_environment
+from .schedule import ScheduleEntry, ScheduleError, build_schedule, resolve_steady_duration
 from .telemetry.nvml_sampler import NVMLTelemetrySampler
+from .telemetry.summary import summarize_telemetry
 from .timing import IterationRecord
-from .workload import StageShape, select_stage, stage_shapes
+from .workload import StageShape, stage_shapes
+
+
+LOG = logging.getLogger(__name__)
 
 
 class RunError(RuntimeError):
@@ -32,8 +41,7 @@ def create_result_dir(base: Path, prefix: str) -> Path:
         name = f"{timestamp}_{prefix}" if suffix == 0 else f"{timestamp}_{prefix}_{suffix:02d}"
         candidate = base / name
         if not candidate.exists():
-            candidate.mkdir(parents=True)
-            (candidate / "logs").mkdir()
+            _prepare_result_dir(candidate)
             return candidate
     raise RunError(f"Could not create a unique result directory under {base}")
 
@@ -48,8 +56,10 @@ def run_benchmark(
     steady_sec: float | None,
     stage_dwell_sec: float | None,
     cycles: int | None,
+    stage_cycle_steady_sec: float | None = None,
     gpu_index: int,
     allow_backend_fallback: bool,
+    result_dir: Path | None = None,
 ) -> Path:
     torch = _require_cuda_torch(gpu_index)
     backend_cfg = cfg.backend
@@ -67,149 +77,562 @@ def run_benchmark(
 
     if replicas not in cfg.replicas.allowed:
         raise RunError(f"replicas must be one of {cfg.replicas.allowed}")
+    try:
+        schedule = build_schedule(
+            cfg,
+            mode=mode,
+            stage=stage,
+            stage_dwell_sec=stage_dwell_sec,
+            cycles=cycles,
+        )
+        steady = resolve_steady_duration(
+            cfg,
+            mode=mode,
+            schedule=schedule,
+            steady_sec=steady_sec,
+            stage_cycle_steady_sec=stage_cycle_steady_sec,
+        )
+    except ScheduleError as exc:
+        raise RunError(str(exc)) from exc
+    warmup = cfg.timing.warmup_sec if warmup_sec is None else warmup_sec
+    if warmup < 0:
+        raise RunError("warmup duration cannot be negative")
 
-    result_dir = create_result_dir(cfg.output.directory, f"{mode}_r{replicas}")
-    metadata = _metadata(cfg, mode, stage, replicas, backend.info.actual_backend or backend.name, gpu_index)
-    environment = collect_environment(gpu_index)
-    (result_dir / "environment.json").write_text(json.dumps(environment, indent=2, sort_keys=True), encoding="utf-8")
-    (result_dir / "run_metadata.json").write_text(json.dumps(metadata, indent=2, sort_keys=True), encoding="utf-8")
-    (result_dir / "resolved_config.yaml").write_text(json.dumps(cfg.raw, indent=2, sort_keys=True), encoding="utf-8")
+    if result_dir is None:
+        result_dir = create_result_dir(cfg.output.directory, f"{mode}_r{replicas}")
+    else:
+        _prepare_result_dir(result_dir)
+
+    metadata = _metadata(
+        cfg,
+        mode,
+        stage,
+        replicas,
+        backend.info.actual_backend or backend.name,
+        gpu_index,
+    )
+    metadata["planned_stage_schedule"] = _schedule_description(schedule)
+    metadata["warmup_sec"] = warmup
+    metadata["steady_sec"] = steady
+    _write_common_inputs(result_dir, cfg, metadata, gpu_index)
+
+    small_validation = _validate_backend_small_shape(torch, backend, cfg)
+    metadata["small_shape_validation"] = small_validation
+    if small_validation["status"] != "passed":
+        metadata["end_timestamp"] = datetime.now(timezone.utc).isoformat()
+        _write_json(result_dir / "run_metadata.json", metadata)
+        raise RunError(f"Small-shape backend validation failed: {small_validation}")
+
+    if warmup > 0:
+        _execute_schedule(
+            torch,
+            backend,
+            schedule,
+            replicas,
+            duration_sec=warmup,
+            measure=False,
+            start_index=0,
+            cfg=cfg,
+            complete_schedule=False,
+        )
 
     sampler = NVMLTelemetrySampler(gpu_index=gpu_index, interval_ms=cfg.telemetry.interval_ms)
-    sampler.start()
-    iterations: list[IterationRecord] = []
+    telemetry_warning: str | None = None
     try:
-        schedule = _schedule(cfg, mode=mode, stage=stage, stage_dwell_sec=stage_dwell_sec, cycles=cycles)
-        warmup = cfg.timing.warmup_sec if warmup_sec is None else warmup_sec
-        steady = cfg.timing.steady_sec if steady_sec is None else steady_sec
-        if warmup > 0:
-            _execute_schedule(torch, backend, schedule, replicas, duration_sec=warmup, measure=False, start_index=0)
-        iterations = _execute_schedule(torch, backend, schedule, replicas, duration_sec=steady, measure=True, start_index=0)
+        sampler.start()
+    except Exception as exc:
+        telemetry_warning = f"NVML telemetry unavailable: {exc!r}"
+        LOG.warning(telemetry_warning)
+
+    iterations: list[IterationRecord] = []
+    executed_schedule: list[dict[str, Any]] = []
+    try:
+        iterations, executed_schedule = _execute_schedule(
+            torch,
+            backend,
+            schedule,
+            replicas,
+            duration_sec=steady,
+            measure=True,
+            start_index=0,
+            cfg=cfg,
+            complete_schedule=mode == "stage-cycle" and stage_cycle_steady_sec is None,
+        )
     finally:
         sampler.stop()
 
+    samples = sampler.samples()
     _write_iterations(result_dir / "iterations.csv", iterations)
-    _write_telemetry(result_dir / "telemetry.csv", sampler.samples())
-    summary = summarize_iterations([asdict(record) for record in iterations], cfg.analysis.latency_spike_mad_multiplier)
+    _write_telemetry(result_dir / "telemetry.csv", samples)
+    summary = summarize_iterations(
+        [asdict(record) for record in iterations], cfg.analysis.latency_spike_mad_multiplier
+    )
+    telemetry_summary = summarize_telemetry(
+        samples, power_cap_proximity_watts=cfg.telemetry.power_cap_proximity_watts
+    )
+    if telemetry_warning:
+        telemetry_summary["warnings"] = [*telemetry_summary["warnings"], telemetry_warning]
+    summary["telemetry"] = telemetry_summary
     _add_cost_summary(summary, cfg, iterations, replicas)
+    metadata["executed_stage_schedule"] = executed_schedule
+    metadata["end_timestamp"] = datetime.now(timezone.utc).isoformat()
+    _write_json(result_dir / "run_metadata.json", metadata)
     write_report(result_dir, summary, metadata)
     return result_dir
 
 
-def calibrate_replicas(cfg: BenchmarkConfig, *, gpu_index: int, replicas: list[int]) -> dict[str, Any]:
+def calibrate_replicas(
+    cfg: BenchmarkConfig,
+    *,
+    gpu_index: int,
+    replicas: list[int],
+    stage: int = 5,
+    warmup_sec: float = 10.0,
+    steady_sec: float = 30.0,
+    residency_threshold: float = 0.9,
+    allow_backend_fallback: bool = False,
+) -> Path:
     if set(replicas) - set(cfg.replicas.allowed):
         raise RunError(f"replicas must be selected from {cfg.replicas.allowed}")
+    if not replicas:
+        raise RunError("at least one replica count is required")
+    if not 0.0 <= residency_threshold <= 1.0:
+        raise RunError("residency threshold must be between 0 and 1")
     _require_cuda_torch(gpu_index)
-    return {
+
+    result_dir = create_result_dir(cfg.output.directory, f"calibration_stage{stage}")
+    root_metadata = _metadata(cfg, "calibration", stage, 0, "per-candidate", gpu_index)
+    root_metadata.update(
+        {
+            "candidate_replicas": sorted(set(replicas)),
+            "residency_threshold": residency_threshold,
+            "warmup_sec": warmup_sec,
+            "steady_sec": steady_sec,
+            "separate_cuda_streams": True,
+        }
+    )
+    _write_common_inputs(result_dir, cfg, root_metadata, gpu_index)
+
+    candidates: list[dict[str, Any]] = []
+    candidate_dirs: list[Path] = []
+    for replica_count in sorted(set(replicas)):
+        LOG.info("Calibrating replica_count=%s at stage=%s", replica_count, stage)
+        candidate_dir = result_dir / f"candidate_r{replica_count}"
+        try:
+            run_benchmark(
+                cfg,
+                mode="fixed",
+                stage=stage,
+                replicas=replica_count,
+                warmup_sec=warmup_sec,
+                steady_sec=steady_sec,
+                stage_dwell_sec=None,
+                cycles=None,
+                gpu_index=gpu_index,
+                allow_backend_fallback=allow_backend_fallback,
+                result_dir=candidate_dir,
+            )
+            candidate_dirs.append(candidate_dir)
+            summary = json.loads((candidate_dir / "summary.json").read_text(encoding="utf-8"))
+            telemetry = summary.get("telemetry", {})
+            latency = summary.get("latency", {})
+            candidates.append(
+                {
+                    "replica_count": replica_count,
+                    "result_directory": str(candidate_dir),
+                    "error": None,
+                    "power_avg_w": telemetry.get("power_avg_w"),
+                    "power_p95_w": telemetry.get("power_p95_w"),
+                    "enforced_power_limit_w": telemetry.get("enforced_power_limit_w"),
+                    "power_cap_residency": telemetry.get("power_cap_residency"),
+                    "software_power_cap_event_residency": telemetry.get(
+                        "software_power_cap_event_residency"
+                    ),
+                    "sm_clock_avg_mhz": telemetry.get("sm_clock_avg_mhz"),
+                    "sm_clock_min_mhz": telemetry.get("sm_clock_min_mhz"),
+                    "latency_p50_us": latency.get("p50_us"),
+                    "latency_p95_us": latency.get("p95_us"),
+                    "latency_p99_us": latency.get("p99_us"),
+                    "finite_output_failures": summary.get("finite_output_failures", 0),
+                    "backend_errors": summary.get("backend_errors", 0),
+                    "cuda_errors": summary.get("cuda_errors", 0),
+                }
+            )
+        except Exception as exc:
+            error = repr(exc)
+            LOG.error("Calibration candidate r%s failed: %s", replica_count, error)
+            candidates.append(
+                {
+                    "replica_count": replica_count,
+                    "result_directory": str(candidate_dir),
+                    "error": error,
+                    "power_avg_w": None,
+                    "power_p95_w": None,
+                    "enforced_power_limit_w": None,
+                    "power_cap_residency": None,
+                    "software_power_cap_event_residency": None,
+                    "sm_clock_avg_mhz": None,
+                    "sm_clock_min_mhz": None,
+                    "latency_p50_us": None,
+                    "latency_p95_us": None,
+                    "latency_p99_us": None,
+                    "finite_output_failures": 0,
+                    "backend_errors": int("cuda" not in error.lower()),
+                    "cuda_errors": int("cuda" in error.lower()),
+                }
+            )
+
+    selected = select_replica_count(candidates, residency_threshold=residency_threshold)
+    calibration_summary = {
+        "stage": stage,
         "gpu_index": gpu_index,
-        "requested_replicas": replicas,
-        "message": "Run short fixed-stage measurements for each replica count and compare telemetry power against the enforced limit.",
+        "residency_threshold": residency_threshold,
+        "selected_replica_count": selected,
+        "calibration_succeeded": selected is not None,
+        "status": (
+            "selected smallest power-cap-saturating replica count"
+            if selected is not None
+            else "no candidate reached the power-cap residency threshold without errors"
+        ),
+        "candidates": candidates,
     }
+    _combine_csv(candidate_dirs, "iterations.csv", result_dir / "iterations.csv")
+    _combine_csv(candidate_dirs, "telemetry.csv", result_dir / "telemetry.csv")
+    _write_json(result_dir / "calibration_summary.json", calibration_summary)
+    _write_json(result_dir / "summary.json", calibration_summary)
+    root_metadata["selected_replica_count"] = selected
+    root_metadata["end_timestamp"] = datetime.now(timezone.utc).isoformat()
+    _write_json(result_dir / "run_metadata.json", root_metadata)
+    report = _calibration_markdown(calibration_summary)
+    (result_dir / "calibration_report.md").write_text(report, encoding="utf-8")
+    (result_dir / "report.md").write_text(report, encoding="utf-8")
+    return result_dir
+
+
+def smoke_backend(
+    cfg: BenchmarkConfig,
+    *,
+    gpu_index: int,
+    level: str,
+    query_length: int,
+    kv_length: int,
+    allow_backend_fallback: bool,
+) -> dict[str, Any]:
+    torch = _require_cuda_torch(gpu_index)
+    backend_cfg = cfg.backend
+    if allow_backend_fallback:
+        from dataclasses import replace
+
+        backend_cfg = replace(backend_cfg, allow_backend_fallback=True)
+    backend = select_backend(backend_cfg)
+    backend.smoke_test()
+    result = {
+        "level": level,
+        "backend_requested": cfg.backend.requested,
+        "backend_actual": backend.info.actual_backend or backend.name,
+        "gpu_index": gpu_index,
+        "tiny_smoke": "passed",
+    }
+    if level == "representative":
+        if query_length <= 0 or kv_length < query_length:
+            raise RunError("representative smoke requires 0 < query_length <= kv_length")
+        shape = StageShape(
+            stage=0,
+            batch_size=1,
+            query_length=query_length,
+            kv_length=kv_length,
+            query_heads=16,
+            kv_heads=2,
+            head_dim=128,
+            causal=True,
+        )
+        q, k, v = _allocate_tensors(torch, shape, seed=cfg.correctness.seed)
+        output = backend.run_attention(q, k, v, causal=True)
+        torch.cuda.synchronize()
+        result.update(
+            {
+                "representative_smoke": "passed",
+                "query_length": query_length,
+                "kv_length": kv_length,
+                "query_heads": 16,
+                "kv_heads": 2,
+                "head_dim": 128,
+                "dtype": "bfloat16",
+                "causal": True,
+                "output_finite": bool(torch.isfinite(output).all().item()),
+            }
+        )
+        if not result["output_finite"]:
+            raise RunError("representative smoke produced non-finite output")
+    return result
+
+
+def _prepare_result_dir(path: Path) -> None:
+    path.mkdir(parents=True, exist_ok=False)
+    (path / "logs").mkdir()
+
+
+def _write_common_inputs(
+    result_dir: Path, cfg: BenchmarkConfig, metadata: dict[str, Any], gpu_index: int
+) -> None:
+    _write_json(result_dir / "environment.json", collect_environment(gpu_index))
+    _write_json(result_dir / "run_metadata.json", metadata)
+    _write_yaml(result_dir / "resolved_config.yaml", cfg.raw)
+    (result_dir / "command.txt").write_text(
+        subprocess.list2cmdline(sys.argv) + "\n", encoding="utf-8"
+    )
+
+
+def _write_yaml(path: Path, data: dict[str, Any]) -> None:
+    try:
+        import yaml  # type: ignore
+    except ModuleNotFoundError as exc:
+        raise RunError("PyYAML is required to write resolved_config.yaml") from exc
+    path.write_text(
+        yaml.safe_dump(data, sort_keys=False, default_flow_style=False), encoding="utf-8"
+    )
 
 
 def _require_cuda_torch(gpu_index: int):
     try:
         import torch
     except Exception as exc:
-        raise RunError(f"PyTorch import failed. Install CUDA-enabled PyTorch on the target workstation: {exc!r}") from exc
+        raise RunError(
+            f"PyTorch import failed. Install CUDA-enabled PyTorch on the target workstation: {exc!r}"
+        ) from exc
     if not torch.cuda.is_available():
-        raise RunError("CUDA is not available. This benchmark command must be run on the lab workstation, not the laptop.")
-    if gpu_index >= torch.cuda.device_count():
-        raise RunError(f"GPU index {gpu_index} is out of range; torch sees {torch.cuda.device_count()} CUDA devices.")
+        raise RunError(
+            "CUDA is not available. This benchmark command must be run on the lab workstation, not the laptop."
+        )
+    if gpu_index < 0 or gpu_index >= torch.cuda.device_count():
+        raise RunError(
+            f"GPU index {gpu_index} is out of range; torch sees {torch.cuda.device_count()} CUDA devices."
+        )
     torch.cuda.set_device(gpu_index)
     return torch
 
 
-def _schedule(
-    cfg: BenchmarkConfig,
+def _execute_schedule(
+    torch,
+    backend,
+    schedule: list[ScheduleEntry],
+    replicas: int,
     *,
-    mode: str,
-    stage: int | None,
-    stage_dwell_sec: float | None,
-    cycles: int | None,
-) -> list[tuple[StageShape, float | None]]:
-    if mode == "fixed":
-        if stage is None:
-            raise RunError("--stage is required for fixed mode")
-        return [(select_stage(cfg.workload, stage), None)]
-    if mode == "stage-cycle":
-        dwell = cfg.timing.stage_dwell_sec if stage_dwell_sec is None else stage_dwell_sec
-        cycle_count = cfg.timing.cycles if cycles is None else cycles
-        return [(shape, dwell) for _ in range(cycle_count) for shape in stage_shapes(cfg.workload)]
-    raise RunError(f"Unsupported mode {mode!r}")
-
-
-def _execute_schedule(torch, backend, schedule: list[tuple[StageShape, float | None]], replicas: int, *, duration_sec: float, measure: bool, start_index: int) -> list[IterationRecord]:
+    duration_sec: float,
+    measure: bool,
+    start_index: int,
+    cfg: BenchmarkConfig,
+    complete_schedule: bool,
+) -> tuple[list[IterationRecord], list[dict[str, Any]]]:
     records: list[IterationRecord] = []
+    executed: list[dict[str, Any]] = []
     deadline = time.monotonic() + duration_sec
     index = start_index
-    while time.monotonic() < deadline:
-        for shape, dwell in schedule:
-            stage_deadline = deadline if dwell is None else min(deadline, time.monotonic() + dwell)
-            tensors = [_allocate_tensors(torch, shape) for _ in range(replicas)]
+    streams = [torch.cuda.Stream() for _ in range(replicas)]
+    golden: dict[tuple[int, int], Any] = {}
+
+    while complete_schedule or time.monotonic() < deadline:
+        for entry in schedule:
+            if not complete_schedule and time.monotonic() >= deadline:
+                break
+            stage_started_ns = time.monotonic_ns()
+            tensors = [
+                _allocate_tensors(
+                    torch,
+                    entry.shape,
+                    seed=cfg.correctness.seed + entry.shape.stage * 100 + replica_index,
+                )
+                for replica_index in range(replicas)
+            ]
+            stage_deadline = (
+                deadline
+                if entry.dwell_sec is None
+                else (
+                    time.monotonic() + entry.dwell_sec
+                    if complete_schedule
+                    else min(deadline, time.monotonic() + entry.dwell_sec)
+                )
+            )
+            stage_iterations = 0
             while time.monotonic() < stage_deadline:
                 host_start = time.monotonic_ns()
                 start_event = torch.cuda.Event(enable_timing=True)
-                end_event = torch.cuda.Event(enable_timing=True)
+                end_events = [torch.cuda.Event(enable_timing=True) for _ in range(replicas)]
                 err: str | None = None
-                finite = True
-                fingerprint = None
+                duration_us: float | None = None
+                stats = {
+                    "mismatch_count": 0,
+                    "nan_count": 0,
+                    "inf_count": 0,
+                    "finite_failure_count": 0,
+                    "backend_error_count": 0,
+                    "cuda_error_count": 0,
+                }
+                fingerprints: list[str] = []
+                outputs: list[Any] = []
                 try:
                     start_event.record()
-                    outputs = [backend.run_attention(q, k, v, causal=shape.causal) for q, k, v in tensors]
-                    end_event.record()
-                    torch.cuda.synchronize()
-                    duration_us = start_event.elapsed_time(end_event) * 1000.0
-                    finite = all(bool(torch.isfinite(output).all().item()) for output in outputs)
-                    fingerprint = _fingerprint(torch, outputs[0])
+                    for replica_index, (stream, tensor_group, end_event) in enumerate(
+                        zip(streams, tensors, end_events)
+                    ):
+                        stream.wait_event(start_event)
+                        with torch.cuda.stream(stream):
+                            q, k, v = tensor_group
+                            outputs.append(
+                                backend.run_attention(q, k, v, causal=entry.shape.causal)
+                            )
+                            end_event.record(stream)
+                    for end_event in end_events:
+                        end_event.synchronize()
+                    duration_us = max(
+                        start_event.elapsed_time(end_event) for end_event in end_events
+                    ) * 1000.0
+                    if measure:
+                        for replica_index, output in enumerate(outputs):
+                            indices = deterministic_sample_indices(
+                                int(output.numel()),
+                                cfg.correctness.sample_count,
+                                cfg.correctness.seed + entry.shape.stage * 100 + replica_index,
+                            )
+                            actual = sample_output(torch, output, indices)
+                            key = (entry.shape.stage, replica_index)
+                            if key not in golden:
+                                golden[key] = actual.clone()
+                            result = compare_samples(
+                                torch,
+                                actual,
+                                golden[key],
+                                atol=cfg.correctness.atol,
+                                rtol=cfg.correctness.rtol,
+                            )
+                            fingerprints.append(result.pop("fingerprint"))
+                            for name, value in result.items():
+                                stats[name] += int(value)
                 except Exception as exc:
-                    torch.cuda.synchronize()
-                    duration_us = None
-                    finite = False
                     err = repr(exc)
+                    stats["backend_error_count"] = int(isinstance(exc, BackendError))
+                    stats["cuda_error_count"] = int("cuda" in err.lower())
+                    stats["finite_failure_count"] += 1
+                    try:
+                        torch.cuda.synchronize()
+                    except Exception as sync_exc:
+                        stats["cuda_error_count"] += 1
+                        err = f"{err}; synchronize failed: {sync_exc!r}"
                 host_end = time.monotonic_ns()
                 if measure:
+                    fingerprint = (
+                        hashlib.sha256("|".join(fingerprints).encode("ascii")).hexdigest()
+                        if fingerprints
+                        else None
+                    )
+                    valid = (
+                        err is None
+                        and stats["mismatch_count"] == 0
+                        and stats["finite_failure_count"] == 0
+                    )
                     records.append(
                         IterationRecord(
                             iteration_index=index,
-                            stage=shape.stage,
+                            stage=entry.shape.stage,
                             replica_count=replicas,
-                            backend=backend.name,
+                            backend=backend.info.actual_backend or backend.name,
                             host_start_timestamp_ns=host_start,
                             host_end_timestamp_ns=host_end,
                             cuda_duration_us=duration_us,
-                            finite_output=finite,
+                            timing_scope="whole_replica_group",
+                            separate_cuda_streams=True,
+                            finite_output=stats["finite_failure_count"] == 0,
                             output_fingerprint=fingerprint,
-                            validation_status="ok" if finite and err is None else "failed",
+                            mismatch_count=stats["mismatch_count"],
+                            nan_count=stats["nan_count"],
+                            inf_count=stats["inf_count"],
+                            finite_failure_count=stats["finite_failure_count"],
+                            backend_error_count=stats["backend_error_count"],
+                            cuda_error_count=stats["cuda_error_count"],
+                            validation_status="ok" if valid else "failed",
                             error_text=err,
                         )
                     )
                     index += 1
-    return records
+                    stage_iterations += 1
+            if measure:
+                executed.append(
+                    {
+                        "cycle": entry.cycle,
+                        "stage": entry.shape.stage,
+                        "planned_dwell_sec": entry.dwell_sec,
+                        "start_monotonic_ns": stage_started_ns,
+                        "end_monotonic_ns": time.monotonic_ns(),
+                        "iterations": stage_iterations,
+                    }
+                )
+        if complete_schedule:
+            break
+    return records, executed
 
 
-def _allocate_tensors(torch, shape: StageShape):
+def _allocate_tensors(torch, shape: StageShape, *, seed: int):
+    generator = torch.Generator(device="cuda")
+    generator.manual_seed(seed)
     q = torch.randn(
         (shape.batch_size, shape.query_length, shape.query_heads, shape.head_dim),
         device="cuda",
         dtype=torch.bfloat16,
+        generator=generator,
     )
     k = torch.randn(
         (shape.batch_size, shape.kv_length, shape.kv_heads, shape.head_dim),
         device="cuda",
         dtype=torch.bfloat16,
+        generator=generator,
     )
-    v = torch.randn_like(k)
+    v = torch.randn(
+        (shape.batch_size, shape.kv_length, shape.kv_heads, shape.head_dim),
+        device="cuda",
+        dtype=torch.bfloat16,
+        generator=generator,
+    )
     return q, k, v
 
 
-def _fingerprint(torch, tensor) -> str:
-    flat = tensor.detach().flatten()
-    count = min(64, flat.numel())
-    if count == 0:
-        return "empty"
-    sample = flat[:count].to("cpu", dtype=torch.float32).numpy().tobytes()
-    return hashlib.sha256(sample).hexdigest()
+def _validate_backend_small_shape(torch, backend, cfg: BenchmarkConfig) -> dict[str, Any]:
+    try:
+        import torch.nn.functional as F
+
+        generator = torch.Generator(device="cuda")
+        generator.manual_seed(cfg.correctness.seed)
+        q = torch.randn((1, 32, 16, 128), device="cuda", dtype=torch.bfloat16, generator=generator)
+        k = torch.randn((1, 32, 2, 128), device="cuda", dtype=torch.bfloat16, generator=generator)
+        v = torch.randn((1, 32, 2, 128), device="cuda", dtype=torch.bfloat16, generator=generator)
+        actual = backend.run_attention(q, k, v, causal=True)
+        q_ref = q.transpose(1, 2)
+        k_ref = k.transpose(1, 2).repeat_interleave(8, dim=1)
+        v_ref = v.transpose(1, 2).repeat_interleave(8, dim=1)
+        reference = F.scaled_dot_product_attention(
+            q_ref, k_ref, v_ref, is_causal=True
+        ).transpose(1, 2)
+        torch.cuda.synchronize()
+        close = torch.isclose(
+            actual.float(),
+            reference.float(),
+            atol=cfg.correctness.atol,
+            rtol=cfg.correctness.rtol,
+            equal_nan=False,
+        )
+        mismatch_count = int((~close).sum().item())
+        nan_count = int(torch.isnan(actual).sum().item())
+        inf_count = int(torch.isinf(actual).sum().item())
+        return {
+            "status": "passed" if mismatch_count == 0 and nan_count == 0 and inf_count == 0 else "failed",
+            "shape": [1, 32, 16, 128],
+            "mismatch_count": mismatch_count,
+            "nan_count": nan_count,
+            "inf_count": inf_count,
+            "atol": cfg.correctness.atol,
+            "rtol": cfg.correctness.rtol,
+        }
+    except Exception as exc:
+        return {"status": "error", "error": repr(exc)}
 
 
 def _write_iterations(path: Path, records: list[IterationRecord]) -> None:
@@ -221,40 +644,46 @@ def _write_iterations(path: Path, records: list[IterationRecord]) -> None:
 
 
 def _write_telemetry(path: Path, samples) -> None:
+    fieldnames = [
+        "monotonic_timestamp_ns",
+        "wall_clock_timestamp",
+        "power_watts",
+        "enforced_power_limit_watts",
+        "temperature_c",
+        "fan_speed_pct",
+        "sm_clock_mhz",
+        "memory_clock_mhz",
+        "gpu_utilization_pct",
+        "memory_utilization_pct",
+        "pstate",
+        "memory_total_mb",
+        "memory_used_mb",
+        "throttle_reasons_raw",
+        "throttle_reasons",
+        "warning",
+    ]
     with path.open("w", newline="", encoding="utf-8") as fh:
-        fieldnames = list(samples[0].__dataclass_fields__.keys()) if samples else []
-        if not fieldnames:
-            fieldnames = [
-                "monotonic_timestamp_ns",
-                "wall_clock_timestamp",
-                "power_watts",
-                "enforced_power_limit_watts",
-                "temperature_c",
-                "fan_speed_pct",
-                "sm_clock_mhz",
-                "memory_clock_mhz",
-                "gpu_utilization_pct",
-                "memory_utilization_pct",
-                "pstate",
-                "memory_total_mb",
-                "memory_used_mb",
-                "throttle_reasons_raw",
-                "throttle_reasons",
-                "warning",
-            ]
         writer = csv.DictWriter(fh, fieldnames=fieldnames)
         writer.writeheader()
         for sample in samples:
             writer.writerow(asdict(sample))
 
 
-def _metadata(cfg: BenchmarkConfig, mode: str, stage: int | None, replicas: int, backend: str, gpu_index: int) -> dict[str, Any]:
+def _metadata(
+    cfg: BenchmarkConfig,
+    mode: str,
+    stage: int | None,
+    replicas: int,
+    backend: str,
+    gpu_index: int,
+) -> dict[str, Any]:
     return {
         "config_name": cfg.name,
         "mode": mode,
         "stage": stage,
         "replica_count": replicas,
-        "backend": backend,
+        "backend_requested": cfg.backend.requested,
+        "backend_actual": backend,
         "gpu_index": gpu_index,
         "random_seed": cfg.correctness.seed,
         "hostname": socket.gethostname(),
@@ -263,19 +692,25 @@ def _metadata(cfg: BenchmarkConfig, mode: str, stage: int | None, replicas: int,
         "git_dirty": bool(_git(["status", "--short"])),
         "start_timestamp": datetime.now(timezone.utc).isoformat(),
         "temperature_policy": cfg.temperature.policy,
+        "separate_cuda_streams": True,
+        "cuda_timing_scope": "whole_replica_group",
     }
 
 
 def _git(args: list[str]) -> str | None:
     try:
-        completed = subprocess.run(["git", *args], capture_output=True, text=True, check=False, timeout=10)
+        completed = subprocess.run(
+            ["git", *args], capture_output=True, text=True, check=False, timeout=10
+        )
     except Exception:
         return None
     value = completed.stdout.strip()
     return value or None
 
 
-def _add_cost_summary(summary: dict[str, Any], cfg: BenchmarkConfig, records: list[IterationRecord], replicas: int) -> None:
+def _add_cost_summary(
+    summary: dict[str, Any], cfg: BenchmarkConfig, records: list[IterationRecord], replicas: int
+) -> None:
     by_stage: dict[int, list[float]] = {}
     for record in records:
         if record.cuda_duration_us is not None:
@@ -290,8 +725,75 @@ def _add_cost_summary(summary: dict[str, Any], cfg: BenchmarkConfig, records: li
             "flops_per_call": cost.attention_flops,
             "effective_tmac_s": cost.tmac_per_second(mean_duration, replicas),
             "effective_tflop_s": cost.tflop_per_second(mean_duration, replicas),
-            "nominal_mac_utilization": None
-            if not cfg.analysis.nominal_bf16_peak_tflops
-            else cost.tflop_per_second(mean_duration, replicas) / cfg.analysis.nominal_bf16_peak_tflops,
+            "nominal_mac_utilization": (
+                None
+                if not cfg.analysis.nominal_bf16_peak_tflops
+                else cost.tflop_per_second(mean_duration, replicas)
+                / cfg.analysis.nominal_bf16_peak_tflops
+            ),
         }
     summary["attention_costs"] = costs
+
+
+def _schedule_description(schedule: list[ScheduleEntry]) -> list[dict[str, Any]]:
+    return [
+        {"cycle": entry.cycle, "stage": entry.shape.stage, "dwell_sec": entry.dwell_sec}
+        for entry in schedule
+    ]
+
+
+def _write_json(path: Path, data: Any) -> None:
+    path.write_text(json.dumps(data, indent=2, sort_keys=True), encoding="utf-8")
+
+
+def _combine_csv(source_dirs: list[Path], filename: str, destination: Path) -> None:
+    header: list[str] | None = None
+    rows: list[dict[str, str]] = []
+    for directory in source_dirs:
+        with (directory / filename).open(newline="", encoding="utf-8") as fh:
+            reader = csv.DictReader(fh)
+            if header is None:
+                header = list(reader.fieldnames or [])
+            rows.extend(reader)
+    with destination.open("w", newline="", encoding="utf-8") as fh:
+        writer = csv.DictWriter(fh, fieldnames=header or [])
+        if header:
+            writer.writeheader()
+            writer.writerows(rows)
+
+
+def _calibration_markdown(summary: dict[str, Any]) -> str:
+    lines = [
+        "# Hy3 Replica Calibration Report",
+        "",
+        f"- Stage: {summary['stage']}",
+        f"- Residency threshold: {summary['residency_threshold']}",
+        f"- Calibration succeeded: {summary['calibration_succeeded']}",
+        f"- Selected replica count: {summary['selected_replica_count']}",
+        f"- Status: {summary['status']}",
+        "",
+        "## Candidates",
+        "",
+        "| Replicas | Power avg W | Power p95 W | Cap residency | SW cap events | SM clock avg/min MHz | Latency p50/p95/p99 us | Failures |",
+        "|---:|---:|---:|---:|---:|---:|---:|---:|",
+    ]
+    for candidate in summary["candidates"]:
+        failures = (
+            int(candidate["finite_output_failures"])
+            + int(candidate["backend_errors"])
+            + int(candidate["cuda_errors"])
+        )
+        lines.append(
+            "| {replica_count} | {power_avg_w} | {power_p95_w} | {power_cap_residency} | "
+            "{software_power_cap_event_residency} | {sm_clock_avg_mhz}/{sm_clock_min_mhz} | "
+            "{latency_p50_us}/{latency_p95_us}/{latency_p99_us} | {failures} |".format(
+                failures=failures, **candidate
+            )
+        )
+    lines.extend(
+        [
+            "",
+            "A null telemetry value means NVML did not expose that field. No replica count is selected unless measured cap residency reaches the threshold and correctness/backend/CUDA failure counts are zero.",
+        ]
+    )
+    return "\n".join(lines) + "\n"

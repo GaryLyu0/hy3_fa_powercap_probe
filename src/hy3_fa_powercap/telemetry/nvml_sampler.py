@@ -51,7 +51,8 @@ class NVMLTelemetrySampler:
 
     def _try(self, fn, scale: float = 1.0):
         try:
-            return fn() / scale
+            value = fn()
+            return value if scale == 1.0 else value / scale
         except Exception:
             return None
 

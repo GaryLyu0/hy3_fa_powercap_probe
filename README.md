@@ -1,4 +1,4 @@
-﻿# Hy3 FlashAttention Power-Cap Probe
+# Hy3 FlashAttention Power-Cap Probe
 
 This repository contains a reproducible benchmark harness for studying a representative Hy3-preview FlashAttention workload under RTX 5090 software power limits, such as 400 W. It does not download or run the full Hy3-preview model and does not require Hy3 model weights.
 
@@ -22,7 +22,7 @@ The default configuration in `configs/hy3_tp4_chunk16k.yaml` preserves one tenso
 - query length 16384
 - cumulative KV lengths 16384, 32768, 49152, 65536, 81920
 
-The five stages represent consecutive 16K chunked-prefill stages. The workload keeps the per-replica shape fixed and uses replica count 1, 2, or 4 to increase attention-derived load.
+The five stages represent consecutive 16K chunked-prefill stages. The workload keeps the per-replica shape fixed and uses replica count 1, 2, or 4 to increase attention-derived load. Each replica owns independent Q/K/V tensors and a separate CUDA stream. Reported CUDA Event latency covers the whole concurrent replica group, from a shared start event to the latest replica end event.
 
 ## Laptop workflow
 
@@ -85,17 +85,23 @@ powershell -ExecutionPolicy Bypass `
   -GpuIndex 0
 ```
 
-Smoke test:
+Smoke tests:
 
 ```powershell
-python -m hy3_fa_powercap run `
-  --config configs/hy3_tp4_chunk16k.yaml `
-  --mode fixed `
-  --stage 1 `
-  --replicas 1 `
-  --warmup-sec 5 `
-  --steady-sec 10
+powershell -ExecutionPolicy Bypass `
+  -File scripts/lab/run_smoke.ps1 `
+  -GpuIndex 0 `
+  -Level tiny
+
+powershell -ExecutionPolicy Bypass `
+  -File scripts/lab/run_smoke.ps1 `
+  -GpuIndex 0 `
+  -Level representative `
+  -QueryLength 1024 `
+  -KvLength 4096
 ```
+
+The representative level preserves 16 query heads, 2 KV heads, head dimension 128, BF16, and causal attention without allocating the full 16K/80K workload.
 
 Calibration:
 
@@ -103,7 +109,10 @@ Calibration:
 python -m hy3_fa_powercap calibrate `
   --config configs/hy3_tp4_chunk16k.yaml `
   --gpu 0 `
-  --replicas 1 2 4
+  --stage 5 `
+  --replicas 1 2 4 `
+  --warmup-sec 10 `
+  --steady-sec 30
 ```
 
 Fixed stage:
@@ -128,6 +137,8 @@ python -m hy3_fa_powercap run `
   --cycles 10
 ```
 
+In stage-cycle mode the default steady duration is derived as `cycles * 5 stages * stage_dwell_sec`; `--stage-cycle-steady-sec` is the explicit override.
+
 Set 400 W explicitly:
 
 ```powershell
@@ -147,7 +158,7 @@ powershell -ExecutionPolicy Bypass `
 
 ## Outputs
 
-Each benchmark run writes a unique timestamped directory under `results/` containing resolved configuration, command metadata, environment data, telemetry, per-iteration timing, summary JSON, and a Markdown report. Generated results, profiler reports, wheels, ZIP exports, and virtual environments are ignored by Git.
+Each benchmark run writes a unique timestamped directory under `results/` containing true YAML resolved configuration, the command, environment and run metadata, telemetry, sampled correctness data, per-iteration timing, summary JSON, logs, and a Markdown report. Calibration additionally writes `calibration_summary.json` and `calibration_report.md`, and exits nonzero when no candidate reaches the configured cap-residency threshold. Generated results, profiler reports, wheels, ZIP exports, and virtual environments are ignored by Git.
 
 ## Backend policy
 

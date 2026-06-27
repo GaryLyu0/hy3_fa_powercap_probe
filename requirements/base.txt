@@ -1,4 +1,2 @@
-# CPU-side validation dependencies. PyYAML is optional at runtime because the
-# bundled config is JSON-compatible YAML, but useful for custom YAML files.
 PyYAML>=6.0
 pytest>=8.0

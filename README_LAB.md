@@ -1,4 +1,4 @@
-﻿# Laboratory Guide
+# Laboratory Guide
 
 Use this guide on the internal RTX 5090 workstation after pulling the selected Git commit. Do not push benchmark outputs back to the repository unless a separate process explicitly asks for that.
 
@@ -38,15 +38,27 @@ Installation uses `pip --no-index` and must not contact public package indexes. 
 ```powershell
 powershell -ExecutionPolicy Bypass `
   -File scripts/lab/run_smoke.ps1 `
-  -GpuIndex 0
+  -GpuIndex 0 `
+  -Level tiny
+
+powershell -ExecutionPolicy Bypass `
+  -File scripts/lab/run_smoke.ps1 `
+  -GpuIndex 0 `
+  -Level representative `
+  -QueryLength 1024 `
+  -KvLength 4096
 
 powershell -ExecutionPolicy Bypass `
   -File scripts/lab/calibrate_power.ps1 `
   -GpuIndex 0 `
-  -Replicas 1,2,4
+  -Stage 5 `
+  -Replicas 1,2,4 `
+  -WarmupSec 10 `
+  -SteadySec 30 `
+  -ResidencyThreshold 0.9
 ```
 
-Power loading must come from the attention workload. Do not add burn kernels, unrelated GEMMs, artificial spin kernels, or CPU busy loops.
+The representative smoke preserves the attention head geometry but deliberately defaults to shorter 1024/4096 sequences. Calibration runs stage 5 for each candidate, uses separate CUDA streams per replica, writes candidate subdirectories plus calibration reports, and fails clearly if no clean candidate reaches the residency threshold. Power loading must come from the attention workload. Do not add burn kernels, unrelated GEMMs, artificial spin kernels, or CPU busy loops.
 
 ## Power limits
 
@@ -84,7 +96,7 @@ powershell -ExecutionPolicy Bypass `
   -SteadySec 10
 ```
 
-For managed power-limit runs, supply explicit limits and `-ManagePowerLimit`. Do not assume 500 W, 450 W, or 400 W is supported; each requested limit is checked by `set_power_limit.ps1`.
+For managed power-limit runs, supply explicit limits and `-ManagePowerLimit`. The matrix script captures the original enforced limit and attempts and verifies restoration in a `finally` block. Do not assume 500 W, 450 W, or 400 W is supported; each requested limit is checked by `set_power_limit.ps1`.
 
 ## Profiling
 
