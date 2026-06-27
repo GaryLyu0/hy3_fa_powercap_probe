@@ -17,13 +17,26 @@ from typing import Any
 from .analysis.mac_model import attention_cost
 from .analysis.report import summarize_iterations, write_report
 from .backends import BackendError, select_backend
-from .calibration import select_replica_count
+from .calibration import calibration_decision
 from .config import BenchmarkConfig
 from .correctness import compare_samples, deterministic_sample_indices, sample_output
 from .environment import collect_environment
+from .golden import (
+    GoldenError,
+    build_golden_document,
+    index_golden_samples,
+    load_golden,
+    save_golden,
+    validate_golden_metadata,
+)
 from .schedule import ScheduleEntry, ScheduleError, build_schedule, resolve_steady_duration
 from .telemetry.nvml_sampler import NVMLTelemetrySampler
 from .telemetry.summary import summarize_telemetry
+from .temperature import (
+    NVMLTemperatureProvider,
+    TemperatureGateError,
+    apply_temperature_policy,
+)
 from .timing import IterationRecord
 from .workload import StageShape, stage_shapes
 
@@ -60,7 +73,28 @@ def run_benchmark(
     gpu_index: int,
     allow_backend_fallback: bool,
     result_dir: Path | None = None,
+    save_golden_path: Path | None = None,
+    load_golden_path: Path | None = None,
+    overwrite_golden: bool = False,
+    allow_golden_metadata_mismatch: bool = False,
+    temperature_policy: str | None = None,
+    temperature_gate_below_c: float | None = None,
+    temperature_gate_timeout_sec: float = 900.0,
+    temperature_gate_interval_sec: float = 5.0,
+    temperature_gate_timeout_policy: str = "fail",
+    allow_temperature_gate_bypass: bool = False,
 ) -> Path:
+    if save_golden_path is not None and save_golden_path.exists() and not overwrite_golden:
+        raise RunError(
+            f"Golden file already exists: {save_golden_path}. Pass --overwrite-golden to replace it."
+        )
+    loaded_golden_document: dict[str, Any] | None = None
+    if load_golden_path is not None:
+        try:
+            loaded_golden_document = load_golden(load_golden_path)
+        except GoldenError as exc:
+            raise RunError(str(exc)) from exc
+
     torch = _require_cuda_torch(gpu_index)
     backend_cfg = cfg.backend
     if allow_backend_fallback:
@@ -114,6 +148,36 @@ def run_benchmark(
     metadata["planned_stage_schedule"] = _schedule_description(schedule)
     metadata["warmup_sec"] = warmup
     metadata["steady_sec"] = steady
+    golden_expected_metadata = _golden_metadata(
+        cfg, schedule, replicas, backend.info.actual_backend or backend.name
+    )
+    loaded_golden_samples: dict[tuple[int, int], dict[str, Any]] = {}
+    golden_metadata_status: dict[str, Any] = {"status": "not-loaded", "mismatches": {}}
+    if loaded_golden_document is not None:
+        try:
+            golden_metadata_status = validate_golden_metadata(
+                loaded_golden_document,
+                golden_expected_metadata,
+                allow_mismatch=allow_golden_metadata_mismatch,
+            )
+            loaded_golden_samples = index_golden_samples(loaded_golden_document)
+            sample_status = _validate_golden_sample_metadata(
+                loaded_golden_samples,
+                cfg,
+                schedule,
+                replicas,
+                allow_mismatch=allow_golden_metadata_mismatch,
+            )
+            if sample_status["mismatches"]:
+                golden_metadata_status["mismatches"].update(sample_status["mismatches"])
+                golden_metadata_status["status"] = "mismatch-allowed"
+        except GoldenError as exc:
+            raise RunError(str(exc)) from exc
+    metadata["golden"] = {
+        "loaded_path": None if load_golden_path is None else str(load_golden_path),
+        "saved_path": None if save_golden_path is None else str(save_golden_path),
+        "metadata_status": golden_metadata_status,
+    }
     _write_common_inputs(result_dir, cfg, metadata, gpu_index)
 
     small_validation = _validate_backend_small_shape(torch, backend, cfg)
@@ -122,6 +186,54 @@ def run_benchmark(
         metadata["end_timestamp"] = datetime.now(timezone.utc).isoformat()
         _write_json(result_dir / "run_metadata.json", metadata)
         raise RunError(f"Small-shape backend validation failed: {small_validation}")
+
+    resolved_temperature_policy = temperature_policy or cfg.temperature.policy
+    metadata["temperature_policy"] = resolved_temperature_policy
+    resolved_gate_below_c = (
+        cfg.temperature.gate_below_c
+        if temperature_gate_below_c is None
+        else temperature_gate_below_c
+    )
+    temperature_provider = None
+    temperature_provider_error: str | None = None
+    try:
+        temperature_provider = NVMLTemperatureProvider(gpu_index)
+    except TemperatureGateError as exc:
+        temperature_provider_error = str(exc)
+    try:
+        gate_metadata = apply_temperature_policy(
+            policy=resolved_temperature_policy,
+            gate_below_c=resolved_gate_below_c,
+            timeout_sec=temperature_gate_timeout_sec,
+            interval_sec=temperature_gate_interval_sec,
+            timeout_policy=temperature_gate_timeout_policy,
+            allow_bypass=allow_temperature_gate_bypass,
+            provider=temperature_provider,
+            provider_error=temperature_provider_error,
+            logger=LOG,
+        )
+    except TemperatureGateError as exc:
+        gate_metadata = {
+            "policy": resolved_temperature_policy,
+            "gate_below_c": resolved_gate_below_c,
+            "initial_temperature_c": None,
+            "benchmark_start_temperature_c": None,
+            "wait_duration_sec": 0.0,
+            "timeout_occurred": False,
+            "bypass_used": False,
+            "provider_error": temperature_provider_error,
+            **exc.metadata,
+            "error": str(exc),
+        }
+        metadata["temperature_gate"] = gate_metadata
+        metadata["end_timestamp"] = datetime.now(timezone.utc).isoformat()
+        _write_json(result_dir / "run_metadata.json", metadata)
+        raise RunError(str(exc)) from exc
+    finally:
+        if temperature_provider is not None:
+            temperature_provider.close()
+    metadata["temperature_gate"] = gate_metadata
+    _write_json(result_dir / "run_metadata.json", metadata)
 
     if warmup > 0:
         _execute_schedule(
@@ -146,6 +258,7 @@ def run_benchmark(
 
     iterations: list[IterationRecord] = []
     executed_schedule: list[dict[str, Any]] = []
+    saved_golden_samples: list[dict[str, Any]] = []
     try:
         iterations, executed_schedule = _execute_schedule(
             torch,
@@ -157,6 +270,8 @@ def run_benchmark(
             start_index=0,
             cfg=cfg,
             complete_schedule=mode == "stage-cycle" and stage_cycle_steady_sec is None,
+            loaded_golden=loaded_golden_samples,
+            saved_golden=saved_golden_samples,
         )
     finally:
         sampler.stop()
@@ -174,10 +289,57 @@ def run_benchmark(
         telemetry_summary["warnings"] = [*telemetry_summary["warnings"], telemetry_warning]
     summary["telemetry"] = telemetry_summary
     _add_cost_summary(summary, cfg, iterations, replicas)
+    post_run_error: str | None = None
+    golden_summary = {
+        "loaded_path": None if load_golden_path is None else str(load_golden_path),
+        "saved_path": None,
+        "metadata_status": golden_metadata_status,
+    }
+    if summary["cross_run_golden_mismatch_count"] > 0:
+        post_run_error = (
+            f"Cross-run golden comparison found {summary['cross_run_golden_mismatch_count']} mismatches"
+        )
+    if save_golden_path is not None:
+        unsafe_counts = {
+            key: summary[key]
+            for key in (
+                "intra_run_drift_mismatch_count",
+                "cross_run_golden_mismatch_count",
+                "nan_count",
+                "inf_count",
+                "finite_output_failures",
+                "backend_errors",
+                "cuda_errors",
+            )
+            if summary[key]
+        }
+        expected_sample_entries = len({entry.shape.stage for entry in schedule}) * replicas
+        if len(saved_golden_samples) != expected_sample_entries:
+            unsafe_counts["missing_sample_entries"] = (
+                expected_sample_entries - len(saved_golden_samples)
+            )
+        if unsafe_counts:
+            post_run_error = post_run_error or f"Refusing to save an invalid golden: {unsafe_counts}"
+            golden_summary["save_status"] = "not-saved-invalid-run"
+        else:
+            try:
+                document = build_golden_document(
+                    golden_expected_metadata, saved_golden_samples
+                )
+                save_golden(save_golden_path, document, overwrite=overwrite_golden)
+                golden_summary["saved_path"] = str(save_golden_path)
+                golden_summary["save_status"] = "saved"
+            except GoldenError as exc:
+                post_run_error = str(exc)
+                golden_summary["save_status"] = "not-saved-error"
+    summary["golden"] = golden_summary
+    metadata["golden"] = golden_summary
     metadata["executed_stage_schedule"] = executed_schedule
     metadata["end_timestamp"] = datetime.now(timezone.utc).isoformat()
     _write_json(result_dir / "run_metadata.json", metadata)
     write_report(result_dir, summary, metadata)
+    if post_run_error is not None:
+        raise RunError(post_run_error)
     return result_dir
 
 
@@ -282,18 +444,15 @@ def calibrate_replicas(
                 }
             )
 
-    selected = select_replica_count(candidates, residency_threshold=residency_threshold)
+    decision = calibration_decision(
+        candidates, residency_threshold=residency_threshold
+    )
+    selected = decision["selected_replica_count"]
     calibration_summary = {
         "stage": stage,
         "gpu_index": gpu_index,
         "residency_threshold": residency_threshold,
-        "selected_replica_count": selected,
-        "calibration_succeeded": selected is not None,
-        "status": (
-            "selected smallest power-cap-saturating replica count"
-            if selected is not None
-            else "no candidate reached the power-cap residency threshold without errors"
-        ),
+        **decision,
         "candidates": candidates,
     }
     _combine_csv(candidate_dirs, "iterations.csv", result_dir / "iterations.csv")
@@ -423,13 +582,17 @@ def _execute_schedule(
     start_index: int,
     cfg: BenchmarkConfig,
     complete_schedule: bool,
+    loaded_golden: dict[tuple[int, int], dict[str, Any]] | None = None,
+    saved_golden: list[dict[str, Any]] | None = None,
 ) -> tuple[list[IterationRecord], list[dict[str, Any]]]:
     records: list[IterationRecord] = []
     executed: list[dict[str, Any]] = []
     deadline = time.monotonic() + duration_sec
     index = start_index
     streams = [torch.cuda.Stream() for _ in range(replicas)]
-    golden: dict[tuple[int, int], Any] = {}
+    intra_run_golden: dict[tuple[int, int], Any] = {}
+    loaded_golden = loaded_golden or {}
+    saved_keys: set[tuple[int, int]] = set()
 
     while complete_schedule or time.monotonic() < deadline:
         for entry in schedule:
@@ -462,6 +625,8 @@ def _execute_schedule(
                 duration_us: float | None = None
                 stats = {
                     "mismatch_count": 0,
+                    "intra_run_drift_mismatch_count": 0,
+                    "cross_run_golden_mismatch_count": 0,
                     "nan_count": 0,
                     "inf_count": 0,
                     "finite_failure_count": 0,
@@ -489,25 +654,67 @@ def _execute_schedule(
                     ) * 1000.0
                     if measure:
                         for replica_index, output in enumerate(outputs):
-                            indices = deterministic_sample_indices(
-                                int(output.numel()),
-                                cfg.correctness.sample_count,
-                                cfg.correctness.seed + entry.shape.stage * 100 + replica_index,
+                            key = (entry.shape.stage, replica_index)
+                            loaded_entry = loaded_golden.get(key)
+                            indices = (
+                                loaded_entry["indices"]
+                                if loaded_entry is not None
+                                else deterministic_sample_indices(
+                                    int(output.numel()),
+                                    cfg.correctness.sample_count,
+                                    cfg.correctness.seed
+                                    + entry.shape.stage * 100
+                                    + replica_index,
+                                )
                             )
                             actual = sample_output(torch, output, indices)
-                            key = (entry.shape.stage, replica_index)
-                            if key not in golden:
-                                golden[key] = actual.clone()
-                            result = compare_samples(
+                            if key not in intra_run_golden:
+                                intra_run_golden[key] = actual.clone()
+                            intra_result = compare_samples(
                                 torch,
                                 actual,
-                                golden[key],
+                                intra_run_golden[key],
                                 atol=cfg.correctness.atol,
                                 rtol=cfg.correctness.rtol,
                             )
-                            fingerprints.append(result.pop("fingerprint"))
-                            for name, value in result.items():
-                                stats[name] += int(value)
+                            fingerprints.append(intra_result["fingerprint"])
+                            stats["intra_run_drift_mismatch_count"] += int(
+                                intra_result["mismatch_count"]
+                            )
+                            stats["nan_count"] += int(intra_result["nan_count"])
+                            stats["inf_count"] += int(intra_result["inf_count"])
+                            stats["finite_failure_count"] += int(
+                                intra_result["finite_failure_count"]
+                            )
+                            if loaded_entry is not None:
+                                expected = torch.tensor(
+                                    loaded_entry["values"], dtype=torch.float32
+                                )
+                                cross_result = compare_samples(
+                                    torch,
+                                    actual,
+                                    expected,
+                                    atol=cfg.correctness.atol,
+                                    rtol=cfg.correctness.rtol,
+                                )
+                                stats["cross_run_golden_mismatch_count"] += int(
+                                    cross_result["mismatch_count"]
+                                )
+                            if saved_golden is not None and key not in saved_keys:
+                                saved_golden.append(
+                                    {
+                                        "stage": entry.shape.stage,
+                                        "kv_length": entry.shape.kv_length,
+                                        "replica_index": replica_index,
+                                        "indices": indices,
+                                        "values": [float(value) for value in actual.tolist()],
+                                    }
+                                )
+                                saved_keys.add(key)
+                            stats["mismatch_count"] = (
+                                stats["intra_run_drift_mismatch_count"]
+                                + stats["cross_run_golden_mismatch_count"]
+                            )
                 except Exception as exc:
                     err = repr(exc)
                     stats["backend_error_count"] = int(isinstance(exc, BackendError))
@@ -544,6 +751,12 @@ def _execute_schedule(
                             finite_output=stats["finite_failure_count"] == 0,
                             output_fingerprint=fingerprint,
                             mismatch_count=stats["mismatch_count"],
+                            intra_run_drift_mismatch_count=stats[
+                                "intra_run_drift_mismatch_count"
+                            ],
+                            cross_run_golden_mismatch_count=stats[
+                                "cross_run_golden_mismatch_count"
+                            ],
                             nan_count=stats["nan_count"],
                             inf_count=stats["inf_count"],
                             finite_failure_count=stats["finite_failure_count"],
@@ -740,6 +953,105 @@ def _schedule_description(schedule: list[ScheduleEntry]) -> list[dict[str, Any]]
         {"cycle": entry.cycle, "stage": entry.shape.stage, "dwell_sec": entry.dwell_sec}
         for entry in schedule
     ]
+
+
+def _golden_metadata(
+    cfg: BenchmarkConfig,
+    schedule: list[ScheduleEntry],
+    replicas: int,
+    backend_actual: str,
+) -> dict[str, Any]:
+    stages = []
+    seen: set[int] = set()
+    for entry in schedule:
+        if entry.shape.stage not in seen:
+            stages.append(
+                {"stage": entry.shape.stage, "kv_length": entry.shape.kv_length}
+            )
+            seen.add(entry.shape.stage)
+    canonical_config = json.dumps(
+        cfg.raw, sort_keys=True, separators=(",", ":"), ensure_ascii=True
+    ).encode("utf-8")
+    return {
+        "repository_git_commit": _git(["rev-parse", "HEAD"]),
+        "config_hash": hashlib.sha256(canonical_config).hexdigest(),
+        "backend_actual": backend_actual,
+        "dtype": cfg.workload.dtype,
+        "batch_size": cfg.workload.batch_size,
+        "query_heads": cfg.workload.query_heads,
+        "kv_heads": cfg.workload.kv_heads,
+        "head_dim": cfg.workload.head_dim,
+        "query_length": cfg.workload.query_length,
+        "stages": stages,
+        "replica_count": replicas,
+        "random_seed": cfg.correctness.seed,
+        "sample_count": cfg.correctness.sample_count,
+        "atol": cfg.correctness.atol,
+        "rtol": cfg.correctness.rtol,
+        "creation_timestamp": datetime.now(timezone.utc).isoformat(),
+        "hostname": socket.gethostname(),
+    }
+
+
+def _validate_golden_sample_metadata(
+    loaded: dict[tuple[int, int], dict[str, Any]],
+    cfg: BenchmarkConfig,
+    schedule: list[ScheduleEntry],
+    replicas: int,
+    *,
+    allow_mismatch: bool,
+) -> dict[str, Any]:
+    mismatches: dict[str, Any] = {}
+    unique_shapes = {entry.shape.stage: entry.shape for entry in schedule}
+    expected_keys = {
+        (stage, replica_index)
+        for stage in unique_shapes
+        for replica_index in range(replicas)
+    }
+    if set(loaded) != expected_keys:
+        mismatches["sample_keys"] = {
+            "golden": sorted(f"{stage}:{replica}" for stage, replica in loaded),
+            "current": sorted(f"{stage}:{replica}" for stage, replica in expected_keys),
+        }
+    for key in sorted(set(loaded) & expected_keys):
+        stage, replica_index = key
+        shape = unique_shapes[stage]
+        numel = (
+            shape.batch_size
+            * shape.query_length
+            * shape.query_heads
+            * shape.head_dim
+        )
+        expected_indices = deterministic_sample_indices(
+            numel,
+            cfg.correctness.sample_count,
+            cfg.correctness.seed + stage * 100 + replica_index,
+        )
+        entry = loaded[key]
+        if entry["indices"] != expected_indices:
+            mismatches[f"indices:{stage}:{replica_index}"] = {
+                "golden": entry["indices"],
+                "current": expected_indices,
+            }
+        if int(entry.get("kv_length", -1)) != shape.kv_length:
+            mismatches[f"kv_length:{stage}:{replica_index}"] = {
+                "golden": entry.get("kv_length"),
+                "current": shape.kv_length,
+            }
+        if any(index < 0 or index >= numel for index in entry["indices"]):
+            mismatches[f"index_bounds:{stage}:{replica_index}"] = {
+                "golden": entry["indices"],
+                "output_numel": numel,
+            }
+    if mismatches and not allow_mismatch:
+        raise GoldenError(
+            "Golden sampled indices or stage coverage mismatch: "
+            + json.dumps(mismatches, sort_keys=True)
+        )
+    return {
+        "status": "mismatch-allowed" if mismatches else "matched",
+        "mismatches": mismatches,
+    }
 
 
 def _write_json(path: Path, data: Any) -> None:

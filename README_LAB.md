@@ -60,6 +60,60 @@ powershell -ExecutionPolicy Bypass `
 
 The representative smoke preserves the attention head geometry but deliberately defaults to shorter 1024/4096 sequences. Calibration runs stage 5 for each candidate, uses separate CUDA streams per replica, writes candidate subdirectories plus calibration reports, and fails clearly if no clean candidate reaches the residency threshold. Power loading must come from the attention workload. Do not add burn kernels, unrelated GEMMs, artificial spin kernels, or CPU busy loops.
 
+## Formal experiment sequence
+
+Use one exact Git commit and one validated backend for every baseline/capped comparison. FlashAttention is preferred. SDPA is for compatibility and debugging unless separately validated; its non-square causal path uses a lower-right mask required by chunked prefill.
+
+1. Pull and record the exact commit, then run preflight.
+2. Run the tiny FlashAttention smoke and the configurable representative smoke.
+3. Capture the original power limit and establish the approved default/high-cap baseline limit.
+4. Run stage 5 with the selected replica count and save a golden JSON.
+5. Set 400 W, verify the enforced limit, and repeat the same run while loading the golden.
+6. Calibrate replicas if the count is not already established.
+7. Run the fixed-stage matrix and the temperature-gated stage-cycle transition test.
+8. Run Nsight Systems and Nsight Compute separately as characterization runs.
+9. Export the result ZIP and restore and verify the original power limit.
+
+Baseline:
+
+```powershell
+python -m hy3_fa_powercap run `
+  --config configs/hy3_tp4_chunk16k.yaml `
+  --mode fixed `
+  --stage 5 `
+  --replicas 2 `
+  --warmup-sec 60 `
+  --steady-sec 180 `
+  --save-golden results/golden/stage5_rep2.json
+```
+
+Matched 400 W comparison after setting and verifying that limit:
+
+```powershell
+python -m hy3_fa_powercap run `
+  --config configs/hy3_tp4_chunk16k.yaml `
+  --mode fixed `
+  --stage 5 `
+  --replicas 2 `
+  --warmup-sec 60 `
+  --steady-sec 180 `
+  --load-golden results/golden/stage5_rep2.json
+```
+
+Temperature-normalized transition test:
+
+```powershell
+python -m hy3_fa_powercap run `
+  --config configs/hy3_tp4_chunk16k.yaml `
+  --mode stage-cycle `
+  --stage-dwell-sec 20 `
+  --cycles 10 `
+  --temperature-policy temperature-gated `
+  --temperature-gate-below-c 45 `
+  --temperature-gate-timeout-sec 900
+```
+
+A golden metadata mismatch, unreadable temperature during a required gate, or gate timeout fails by default. Overrides are deliberately named and recorded. Do not overwrite baseline goldens without `--overwrite-golden`.
 ## Power limits
 
 Preflight never modifies the power limit. Only `set_power_limit.ps1` and matrix runs with `-ManagePowerLimit` change it.
@@ -118,7 +172,7 @@ powershell -ExecutionPolicy Bypass `
   -Replicas 1
 ```
 
-Nsight Compute queries supported metrics first and records profiler command lines. Treat profiler data separately from native stability data because replay and instrumentation perturb timings.
+Nsight Compute queries supported metrics first and records profiler command lines. Treat it as characterization, not native stability timing, because replay and instrumentation perturb timings. Nominal MAC utilization in ordinary reports is based on modeled Attention MACs and is not measured Tensor Core hardware utilization.
 
 ## Export
 

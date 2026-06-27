@@ -1,4 +1,4 @@
-from __future__ import annotations
+﻿from __future__ import annotations
 
 from typing import Any
 
@@ -20,3 +20,20 @@ def select_replica_count(
         and int(candidate.get("cuda_errors", 0)) == 0
     ]
     return min(eligible) if eligible else None
+
+
+def calibration_decision(
+    candidates: list[dict[str, Any]], *, residency_threshold: float
+) -> dict[str, Any]:
+    selected = select_replica_count(
+        candidates, residency_threshold=residency_threshold
+    )
+    return {
+        "selected_replica_count": selected,
+        "calibration_succeeded": selected is not None,
+        "status": (
+            "selected smallest power-cap-saturating replica count"
+            if selected is not None
+            else "no candidate reached the power-cap residency threshold without errors"
+        ),
+    }

@@ -5,7 +5,7 @@ import pytest
 from hy3_fa_powercap.analysis.report import write_report
 from hy3_fa_powercap.backends.base import BackendError
 from hy3_fa_powercap.backends.sdpa_backend import expand_gqa_heads, to_sdpa_layout
-from hy3_fa_powercap.calibration import select_replica_count
+from hy3_fa_powercap.calibration import calibration_decision, select_replica_count
 from hy3_fa_powercap.config import load_config
 from hy3_fa_powercap.schedule import ScheduleError, build_schedule, resolve_steady_duration
 from hy3_fa_powercap.telemetry.base import TelemetrySample
@@ -106,6 +106,9 @@ def test_telemetry_summary_is_null_safe_and_calculates_residency():
     ]
     summary = summarize_telemetry(rows, power_cap_proximity_watts=10.0)
     assert summary["power_avg_w"] == 290.0
+    assert summary["power_std_w"] == 5.0
+    assert summary["power_p95_w"] == pytest.approx(294.5)
+    assert summary["power_max_w"] == 295.0
     assert summary["power_cap_residency"] == 0.5
     assert summary["software_power_cap_event_residency"] == 0.5
     assert summary["temperature_slope_c_per_min"] == pytest.approx(5.0)
@@ -134,3 +137,6 @@ def test_calibration_selects_smallest_clean_candidate_or_none():
     candidates[1]["finite_output_failures"] = 1
     candidates[0]["power_cap_residency"] = 0.8
     assert select_replica_count(candidates, residency_threshold=0.9) is None
+    decision = calibration_decision(candidates, residency_threshold=0.9)
+    assert decision["selected_replica_count"] is None
+    assert "no candidate" in decision["status"]

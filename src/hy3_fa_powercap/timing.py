@@ -18,6 +18,8 @@ class IterationRecord:
     finite_output: bool
     output_fingerprint: str | None
     mismatch_count: int
+    intra_run_drift_mismatch_count: int
+    cross_run_golden_mismatch_count: int
     nan_count: int
     inf_count: int
     finite_failure_count: int

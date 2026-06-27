@@ -156,12 +156,52 @@ powershell -ExecutionPolicy Bypass `
   -GpuIndex 0
 ```
 
+## Formal baseline and capped workflow
+
+On the laptop, run `pytest` and `scripts/laptop/verify_release.ps1`, then commit and push the exact revision. On the internal RTX 5090 workstation, pull that revision and record `git rev-parse HEAD` before collecting data.
+
+Run preflight and both smoke levels before formal measurements. Establish the default or approved high power limit, then save a stage-5 golden from the uncapped/high-cap baseline:
+
+```powershell
+python -m hy3_fa_powercap run `
+  --config configs/hy3_tp4_chunk16k.yaml `
+  --mode fixed --stage 5 --replicas 2 `
+  --warmup-sec 60 --steady-sec 180 `
+  --save-golden results/golden/stage5_rep2.json
+```
+
+After setting 400 W, use the same commit, config, backend, seed, stage, and replica count and load that golden:
+
+```powershell
+python -m hy3_fa_powercap run `
+  --config configs/hy3_tp4_chunk16k.yaml `
+  --mode fixed --stage 5 --replicas 2 `
+  --warmup-sec 60 --steady-sec 180 `
+  --load-golden results/golden/stage5_rep2.json
+```
+
+Golden files are JSON and contain shape/backend/config metadata, deterministic sampled indices, and sampled values. Existing files are protected unless `--overwrite-golden` is explicit. Metadata mismatches fail by default; `--allow-golden-metadata-mismatch` is intended only for deliberate diagnostic comparisons and is recorded in the result metadata.
+
+If thermal normalization is required, gate the start explicitly:
+
+```powershell
+python -m hy3_fa_powercap run `
+  --config configs/hy3_tp4_chunk16k.yaml `
+  --mode stage-cycle --stage-dwell-sec 20 --cycles 10 `
+  --temperature-policy temperature-gated `
+  --temperature-gate-below-c 45 `
+  --temperature-gate-timeout-sec 900
+```
+
+The default timeout policy is failure. Continuing after timeout requires `--temperature-gate-timeout-policy continue`; bypassing unavailable NVML temperature data requires `--allow-temperature-gate-bypass`. Both decisions are recorded.
+
+After the baseline/capped pair, calibrate if the replica count is unknown, run the fixed-stage matrix and stage-cycle transition test, perform Nsight Systems and Nsight Compute characterization separately, export the result ZIP, and restore the original power limit.
 ## Outputs
 
 Each benchmark run writes a unique timestamped directory under `results/` containing true YAML resolved configuration, the command, environment and run metadata, telemetry, sampled correctness data, per-iteration timing, summary JSON, logs, and a Markdown report. Calibration additionally writes `calibration_summary.json` and `calibration_report.md`, and exits nonzero when no candidate reaches the configured cap-residency threshold. Generated results, profiler reports, wheels, ZIP exports, and virtual environments are ignored by Git.
 
 ## Backend policy
 
-The preferred backend is official FlashAttention through `flash_attn_with_kvcache`. The fallback backend is PyTorch SDPA with the CUDA Flash Attention implementation requested when available. Fallback is explicit: if FlashAttention imports but fails on the target workload, the run exits unless `--allow-backend-fallback` is supplied.
+The preferred backend for formal experiments is official FlashAttention through `flash_attn_with_kvcache`. PyTorch SDPA is a compatibility/debug fallback unless it is explicitly validated for the target stack. For chunked prefill where query length is shorter than KV length, SDPA uses a lower-right causal mask so each query attends to all completed historical chunks and only the causal portion of the current chunk; the default upper-left non-square causal interpretation is incorrect for this workload. Fallback is explicit: `--allow-backend-fallback` permits SDPA selection when FlashAttention cannot be imported. Runtime backend failures do not silently switch implementations.
 
-Nsight Compute characterization is separate from stability data because profiling can replay kernels and perturb timings.
+Nominal MAC utilization is derived from modeled Attention MACs and a configured nominal peak; it is not measured Tensor Core hardware utilization. Nsight Compute is a characterization run, not native stability timing, because replay and instrumentation perturb execution.

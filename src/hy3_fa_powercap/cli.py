@@ -57,6 +57,22 @@ def build_parser() -> argparse.ArgumentParser:
         type=float,
         help="Explicit stage-cycle duration override; otherwise cycles * stages * dwell is used",
     )
+    run.add_argument("--save-golden", type=Path)
+    run.add_argument("--load-golden", type=Path)
+    run.add_argument("--overwrite-golden", action="store_true")
+    run.add_argument("--allow-golden-metadata-mismatch", action="store_true")
+    run.add_argument(
+        "--temperature-policy", choices=["continuous", "temperature-gated"]
+    )
+    run.add_argument("--temperature-gate-below-c", type=float)
+    run.add_argument("--temperature-gate-timeout-sec", type=float, default=900.0)
+    run.add_argument("--temperature-gate-interval-sec", type=float, default=5.0)
+    run.add_argument(
+        "--temperature-gate-timeout-policy",
+        choices=["fail", "continue"],
+        default="fail",
+    )
+    run.add_argument("--allow-temperature-gate-bypass", action="store_true")
     run.set_defaults(func=cmd_run)
 
     smoke = sub.add_parser("smoke", help="Run tiny or representative backend smoke checks")
@@ -122,6 +138,16 @@ def cmd_run(args: argparse.Namespace) -> int:
         stage_cycle_steady_sec=args.stage_cycle_steady_sec,
         gpu_index=args.gpu,
         allow_backend_fallback=args.allow_backend_fallback,
+        save_golden_path=args.save_golden,
+        load_golden_path=args.load_golden,
+        overwrite_golden=args.overwrite_golden,
+        allow_golden_metadata_mismatch=args.allow_golden_metadata_mismatch,
+        temperature_policy=args.temperature_policy,
+        temperature_gate_below_c=args.temperature_gate_below_c,
+        temperature_gate_timeout_sec=args.temperature_gate_timeout_sec,
+        temperature_gate_interval_sec=args.temperature_gate_interval_sec,
+        temperature_gate_timeout_policy=args.temperature_gate_timeout_policy,
+        allow_temperature_gate_bypass=args.allow_temperature_gate_bypass,
     )
     print(f"wrote result directory: {result_dir}")
     return 0
