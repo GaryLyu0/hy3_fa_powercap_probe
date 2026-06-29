@@ -114,6 +114,21 @@ python -m hy3_fa_powercap run `
 ```
 
 A golden metadata mismatch, unreadable temperature during a required gate, or gate timeout fails by default. Overrides are deliberately named and recorded. Do not overwrite baseline goldens without `--overwrite-golden`.
+## First RTX 5090 lab run checklist
+
+1. Pull the exact commit on the lab workstation and record its hash.
+2. Run preflight and inspect `environment.json`.
+3. Run the tiny FlashAttention smoke.
+4. Run the representative smoke.
+5. Capture the original limit, then set or confirm the approved default/high power limit.
+6. Run the stage-5 baseline and save its golden JSON.
+7. Set and verify the 400 W power limit.
+8. Repeat the same stage and replica count while loading the baseline golden.
+9. Run calibration if the replica count is still unknown.
+10. Run the fixed-stage matrix only after smoke, golden comparison, and calibration are valid.
+11. Run Nsight Systems and Nsight Compute separately from native timing.
+12. Export the selected result directories.
+13. Restore and verify the original power limit.
 ## Power limits
 
 Preflight never modifies the power limit. Only `set_power_limit.ps1` and matrix runs with `-ManagePowerLimit` change it.

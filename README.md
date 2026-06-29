@@ -196,6 +196,15 @@ python -m hy3_fa_powercap run `
 The default timeout policy is failure. Continuing after timeout requires `--temperature-gate-timeout-policy continue`; bypassing unavailable NVML temperature data requires `--allow-temperature-gate-bypass`. Both decisions are recorded.
 
 After the baseline/capped pair, calibrate if the replica count is unknown, run the fixed-stage matrix and stage-cycle transition test, perform Nsight Systems and Nsight Compute characterization separately, export the result ZIP, and restore the original power limit.
+## First RTX 5090 lab run checklist
+
+1. Pull and record the exact commit; run preflight.
+2. Run tiny and representative smoke tests.
+3. Capture the original power limit and confirm the approved baseline limit.
+4. Save the stage-5 baseline golden.
+5. Set and verify 400 W; repeat the matched run with the loaded golden.
+6. Calibrate if replicas are unknown, then run the fixed matrix and stage-cycle test.
+7. Run Nsight tools separately, export results, and restore the original power limit.
 ## Outputs
 
 Each benchmark run writes a unique timestamped directory under `results/` containing true YAML resolved configuration, the command, environment and run metadata, telemetry, sampled correctness data, per-iteration timing, summary JSON, logs, and a Markdown report. Calibration additionally writes `calibration_summary.json` and `calibration_report.md`, and exits nonzero when no candidate reaches the configured cap-residency threshold. Generated results, profiler reports, wheels, ZIP exports, and virtual environments are ignored by Git.

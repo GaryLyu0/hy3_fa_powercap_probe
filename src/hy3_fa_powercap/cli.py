@@ -182,7 +182,14 @@ def cmd_calibrate(args: argparse.Namespace) -> int:
     summary = json.loads((result_dir / "calibration_summary.json").read_text(encoding="utf-8"))
     print(json.dumps(summary, indent=2, sort_keys=True))
     print(f"wrote calibration result directory: {result_dir}")
-    return 0 if summary["calibration_succeeded"] else 3
+    if summary["calibration_succeeded"]:
+        return 0
+    print(
+        "calibration did not find a valid power-cap-saturating replica count; "
+        "review calibration_report.md",
+        file=sys.stderr,
+    )
+    return 3
 
 
 if __name__ == "__main__":
