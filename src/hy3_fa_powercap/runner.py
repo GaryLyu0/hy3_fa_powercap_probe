@@ -497,27 +497,29 @@ def smoke_backend(
             raise RunError("representative smoke requires 0 < query_length <= kv_length")
         shape = StageShape(
             stage=0,
-            batch_size=1,
+            batch_size=cfg.workload.batch_size,
+            query_heads=cfg.workload.query_heads,
+            kv_heads=cfg.workload.kv_heads,
+            head_dim=cfg.workload.head_dim,
             query_length=query_length,
             kv_length=kv_length,
-            query_heads=16,
-            kv_heads=2,
-            head_dim=128,
-            causal=True,
+            history_length=kv_length - query_length,
+            causal=cfg.workload.causal,
+            dtype=cfg.workload.dtype,
         )
         q, k, v = _allocate_tensors(torch, shape, seed=cfg.correctness.seed)
-        output = backend.run_attention(q, k, v, causal=True)
+        output = backend.run_attention(q, k, v, causal=shape.causal)
         torch.cuda.synchronize()
         result.update(
             {
                 "representative_smoke": "passed",
-                "query_length": query_length,
-                "kv_length": kv_length,
-                "query_heads": 16,
-                "kv_heads": 2,
-                "head_dim": 128,
-                "dtype": "bfloat16",
-                "causal": True,
+                "query_length": shape.query_length,
+                "kv_length": shape.kv_length,
+                "query_heads": shape.query_heads,
+                "kv_heads": shape.kv_heads,
+                "head_dim": shape.head_dim,
+                "dtype": shape.dtype,
+                "causal": shape.causal,
                 "output_finite": bool(torch.isfinite(output).all().item()),
             }
         )
